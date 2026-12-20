@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Create a Debian 12 LXC on Proxmox VE and install CubeCoders AMP inside it
+# using AMP's official installer (getamp.sh).
+# Run as root on the Proxmox host:  bash amp-lxc-install.sh
+set -Eeuo pipefail
+
+# ---------- Defaults (override by exporting before running) ----------
+CTID="${CTID:-$(pvesh get /cluster/nextid)}"
+HOSTNAME="${HOSTNAME_CT:-amp}"
+CORES="${CORES:-4}"
+RAM_MB="${RAM_MB:-8192}"
+SWAP_MB="${SWAP_MB:-1024}"
+DISK_GB="${DISK_GB:-40}"
+STORAGE="${STORAGE:-local-lvm}"          # container rootfs storage
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
+BRIDGE="${BRIDGE:-vmbr0}"
+NET="${NET:-dhcp}"                       # "dhcp" or "192.168.1.50/24,gw=192.168.1.1"
+DNS="${DNS:-}"                           # optional, e.g. "1.1.1.1"
+
+# ---------- Sanity checks ----------
+[[ $EUID -eq 0 ]] || { echo "Run as root on the Proxmox host."; exit 1; }
+command -v pct >/dev/null || { echo "pct not found - this must run on a Proxmox VE host."; exit 1; }
+[[ -t 0 ]] || { echo "Run this from an interactive terminal (AMP's installer asks for your licence key)."; exit 1; }
+
+read -rsp "Root password for the container: " CT_PASS; echo
+[[ -n "$CT_PASS" ]] || { echo "Container root password required."; exit 1; }
+
+# ---------- Template ----------
+echo ">> Updating template list..."
+pveam update >/dev/null
+TEMPLATE="$(pveam available --section system | awk '/debian-12-standard/ {print $2}' | sort -V | tail -n1)"
+[[ -n "$TEMPLATE" ]] || { echo "Could not find a Debian 12 template."; exit 1; }
+if ! pveam list "$TEMPLATE_STORAGE" | grep -q "$TEMPLATE"; then
+  echo ">> Downloading $TEMPLATE..."
+  pveam download "$TEMPLATE_STORAGE" "$TEMPLATE"
+fi
+
+# ---------- Create container ----------
+if [[ "$NET" == "dhcp" ]]; then
+  NETCFG="name=eth0,bridge=${BRIDGE},ip=dhcp"
+else
+  NETCFG="name=eth0,bridge=${BRIDGE},ip=${NET}"
+fi
+
+EXTRA=()
+[[ -n "$DNS" ]] && EXTRA+=(--nameserver "$DNS")
+
+echo ">> Creating container $CTID ($HOSTNAME)..."
+pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}" \
+  --hostname "$HOSTNAME" \
+  --cores "$CORES" \
+  --memory "$RAM_MB" \
+  --swap "$SWAP_MB" \
+  --rootfs "${STORAGE}:${DISK_GB}" \
+  --net0 "$NETCFG" \
+  --unprivileged 1 \
+  --features nesting=1,keyctl=1 \
+  --onboot 1 \
+  --password "$CT_PASS" \
+  --ostype debian \
+  "${EXTRA[@]}"
+
+pct start "$CTID"
+
+echo ">> Waiting for network..."
+ONLINE=0
+for _ in $(seq 1 30); do
+  if pct exec "$CTID" -- bash -c 'getent hosts cubecoders.com >/dev/null 2>&1'; then ONLINE=1; break; fi
+  sleep 2
+done
+[[ $ONLINE -eq 1 ]] || {
+  echo "Container cannot resolve cubecoders.com. Check DNS/bridge/VLAN/firewall"
+  echo "(try DNS=1.1.1.1 when running this script). Container $CTID left in place."
+  exit 1
+}
+
+# ---------- Prepare the container ----------
+pct exec "$CTID" -- bash -s <<'INNER'
+set -Eeuo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# Prefer IPv4: a half-working IPv6 route in LXC is a common cause of failed downloads
+echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
+
+apt-get update
+apt-get -y upgrade
+apt-get install -y --no-install-recommends \
+  curl wget gnupg ca-certificates sudo git tmux unzip tar xz-utils \
+  dirmngr lsb-release iputils-ping procps locales
+
+# 32-bit libs are needed by many game servers (SteamCMD etc.)
+dpkg --add-architecture i386
+apt-get update
+apt-get install -y lib32gcc-s1 lib32stdc++6 libc6-i386 || true
+
+# Fail early if CubeCoders is unreachable over HTTPS
+curl -fsS -4 -o /dev/null https://cubecoders.com \
+  || { echo "Cannot reach https://cubecoders.com from the container."; exit 1; }
+curl -fsS -4 -o /dev/null https://repo.cubecoders.com/archive.key \
+  || { echo "Cannot reach repo.cubecoders.com from the container."; exit 1; }
+INNER
+
+# ---------- Run AMP's official installer (interactive) ----------
+echo
+echo ">> Starting the official AMP installer inside container $CTID."
+echo ">> Answer its prompts: licence key, admin username/password, port."
+echo
+pct exec "$CTID" -- bash -c 'bash <(wget -qO- getamp.sh)'
+
+# ---------- Done ----------
+IP="$(pct exec "$CTID" -- hostname -I | awk '{print $1}')"
+echo
+echo "=============================================="
+echo " AMP installer finished in container $CTID"
+echo " Web UI:  http://${IP}:<port you chose, default 8080>"
+echo " Shell:   pct enter $CTID"
+echo "=============================================="
